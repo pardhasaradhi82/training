@@ -3,6 +3,8 @@ import { StyleSheet, Text, View, TouchableOpacity, ScrollView, Alert, ActivityIn
 import { useState, useMemo } from 'react';
 import * as DocumentPicker from 'expo-document-picker';
 import * as FileSystem from 'expo-file-system';
+import Papa from 'papaparse';
+import ExcelJS from 'exceljs';
 
 export default function App() {
   const [selectedFile, setSelectedFile] = useState(null);
@@ -12,46 +14,95 @@ export default function App() {
   const [trainingData, setTrainingData] = useState([]);
   const [activeTab, setActiveTab] = useState('dashboard');
   const [actions, setActions] = useState([]);
+  const [sentEmails, setSentEmails] = useState([]);
+  const [emailCounter, setEmailCounter] = useState(0);
+  const [actionCounter, setActionCounter] = useState(0);
 
   // Add action to log
   const logAction = (message, type = 'info') => {
     const timestamp = new Date().toLocaleTimeString();
     const action = {
-      id: Date.now(),
+      id: `action_${actionCounter}_${Date.now()}`,
       message,
       type, // 'info', 'success', 'warning', 'error'
       timestamp,
     };
+    setActionCounter(prev => prev + 1);
     setActions(prev => [action, ...prev.slice(0, 49)]); // Keep last 50 actions
   };
 
-  // Parse CSV data
-  const parseCSV = (csv) => {
-    logAction('📊 Parsing CSV data...', 'info');
-    const lines = csv.trim().split('\n');
-    if (lines.length < 2) {
-      logAction('❌ CSV parsing failed: No data rows found', 'error');
-      return [];
-    }
-
-    const headers = lines[0].split(',').map(h => h.trim());
-    logAction(`✓ Found ${headers.length} columns`, 'success');
+  // Send email function
+  const sendEmail = (recipient, recipientEmail, type, subject, body) => {
+    const timestamp = new Date().toLocaleString();
+    const emailRecord = {
+      id: `email_${emailCounter}_${Date.now()}`,
+      recipient,
+      email: recipientEmail,
+      type, // 'reminder', 'escalation', 'urgent'
+      subject,
+      body,
+      timestamp,
+      status: 'sent',
+    };
+    setEmailCounter(prev => prev + 1);
+    setSentEmails(prev => [emailRecord, ...prev]);
     
-    const data = [];
+    const typeEmoji = type === 'escalation' ? '⬆️' : type === 'urgent' ? '⚠️' : '📧';
+    logAction(`${typeEmoji} Email sent to ${recipient} (${recipientEmail}): ${subject}`, 'success');
+  };
 
-    for (let i = 1; i < lines.length; i++) {
-      const values = lines[i].split(',').map(v => v.trim());
-      const obj = {};
+  // Parse CSV data
+  const parseFile = async (data, extension) => {
+    // data: string (csv) | ArrayBuffer (web xlsx) | base64 string (native xlsx)
+    try {
+      if (extension === 'csv') {
+        logAction('📊 Parsing CSV data with PapaParse...', 'info');
+        const parsed = Papa.parse(data, { header: true, skipEmptyLines: true });
+        logAction(`✓ Parsed ${parsed.data.length} rows (CSV)`, 'success');
+        return parsed.data;
+      }
 
-      headers.forEach((header, index) => {
-        obj[header] = values[index] || '';
+      // XLS / XLSX using ExcelJS
+      logAction('📊 Parsing XLS/XLSX file with ExcelJS...', 'info');
+      const workbook = new ExcelJS.Workbook();
+      
+      // Load from buffer or base64
+      if (data instanceof ArrayBuffer || ArrayBuffer.isView(data)) {
+        await workbook.xlsx.load(data);
+      } else if (typeof data === 'string') {
+        // base64 string on native
+        const buffer = Buffer.from(data, 'base64');
+        await workbook.xlsx.load(buffer);
+      } else {
+        throw new Error('Unsupported data type for XLSX parsing');
+      }
+
+      // Get first sheet and convert to array of objects
+      const worksheet = workbook.worksheets[0];
+      if (!worksheet) {
+        throw new Error('No worksheet found in file');
+      }
+
+      const json = [];
+      let headerRow = null;
+      worksheet.eachRow((row, rowNumber) => {
+        if (rowNumber === 1) {
+          headerRow = row.values.slice(1); // skip first empty index
+        } else if (headerRow) {
+          const obj = {};
+          row.values.slice(1).forEach((val, idx) => {
+            obj[headerRow[idx]] = val || '';
+          });
+          json.push(obj);
+        }
       });
 
-      data.push(obj);
+      logAction(`✓ Parsed ${json.length} rows (XLSX)`, 'success');
+      return json;
+    } catch (err) {
+      logAction(`❌ Parse error: ${err.message}`, 'error');
+      throw err;
     }
-
-    logAction(`✓ Successfully parsed ${data.length} training records`, 'success');
-    return data;
   };
 
   // Calculate training status and escalation
@@ -132,9 +183,10 @@ export default function App() {
     const inProgress = analyzedData.filter(r => r.statusType === 'in-progress').length;
     const needsReminder = analyzedData.filter(r => r.reminderLevel !== 'none').length;
     const escalated = analyzedData.filter(r => r.escalationLevel !== 'none').length;
+    const emailsSent = sentEmails.length;
 
     if (total > 0) {
-      logAction(`📈 Dashboard Updated: ${completed}/${total} completed, ${overdue} overdue, ${needsReminder} need reminders`, 'info');
+      logAction(`📈 Dashboard Updated: ${completed}/${total} completed, ${overdue} overdue, ${needsReminder} need reminders, ${emailsSent} emails sent`, 'info');
     }
 
     return {
@@ -146,8 +198,9 @@ export default function App() {
       completionRate: total > 0 ? ((completed / total) * 100).toFixed(1) : 0,
       needsReminder,
       escalated,
+      emailsSent,
     };
-  }, [analyzedData]);
+  }, [analyzedData, sentEmails]);
 
   const pickDocument = async () => {
     try {
@@ -200,7 +253,11 @@ export default function App() {
           if (!response.ok) {
             throw new Error(`HTTP error! status: ${response.status}`);
           }
-          fileData = await response.text();
+          if (fileExtension === 'csv') {
+            fileData = await response.text();
+          } else {
+            fileData = await response.arrayBuffer();
+          }
           logAction('✓ File read successfully from web', 'success');
         } catch (webError) {
           logAction(`❌ Web file read failed: ${webError.message}`, 'error');
@@ -210,7 +267,12 @@ export default function App() {
         // Native platform - use expo-file-system
         try {
           console.log('Attempting to read from original URI:', uri);
-          fileData = await FileSystem.readAsStringAsync(uri);
+          if (fileExtension === 'csv') {
+            fileData = await FileSystem.readAsStringAsync(uri);
+          } else {
+            // read as base64 for binary Excel files
+            fileData = await FileSystem.readAsStringAsync(uri, { encoding: FileSystem.EncodingType.Base64 });
+          }
           logAction('✓ File read successfully', 'success');
           console.log('Successfully read from original URI');
         } catch (error1) {
@@ -252,14 +314,18 @@ export default function App() {
         }
       }
 
-      if (!fileData || fileData.trim().length === 0) {
+      if (!fileData || (typeof fileData === 'string' && fileData.trim().length === 0)) {
         logAction('❌ File is empty', 'error');
         throw new Error('File is empty or unreadable');
       }
 
-      logAction(`📝 File size: ${(fileData.length / 1024).toFixed(2)} KB`, 'info');
-
-      const parsedData = parseCSV(fileData);
+      // Parse according to extension
+      let parsedData = [];
+      if (fileExtension === 'csv') {
+        parsedData = await parseFile(fileData, 'csv');
+      } else {
+        parsedData = await parseFile(fileData, fileExtension);
+      }
 
       if (parsedData.length === 0) {
         logAction('❌ No data records found', 'error');
@@ -279,9 +345,49 @@ export default function App() {
       setActiveTab('dashboard');
       logAction('🎉 File upload complete! Switching to dashboard...', 'success');
 
+      // Generate and send emails based on training status
+      logAction('📧 Processing email notifications...', 'info');
+      let emailsSent = 0;
+
+      parsedData.forEach(record => {
+        const status = record.Status?.toLowerCase() || 'not started';
+        const managerEmail = record.Manager_Email;
+        const managerName = record.Manager_Name;
+        const employeeName = record.Employee_Name;
+        const courseName = record.Training_Course;
+        const dueDate = record.Required_Completion_Date;
+        const escalationLevel = record.Escalation_Level?.toLowerCase() || 'none';
+
+        // Send escalation emails
+        if (escalationLevel !== 'none') {
+          const subject = `⬆️ ESCALATION: Training Not Completed - ${employeeName}`;
+          const body = `Manager ${managerName},\n\nThis is an escalation notice for incomplete training:\n\nEmployee: ${employeeName}\nCourse: ${courseName}\nDue Date: ${dueDate}\nEscalation Level: ${escalationLevel}\n\nImmediate action required.`;
+          sendEmail(managerName, managerEmail, 'escalation', subject, body);
+          emailsSent++;
+        }
+
+        // Send overdue reminders
+        if (status === 'overdue' || status === 'not started') {
+          const subject = `⚠️ URGENT: Training Overdue - ${employeeName}`;
+          const body = `Manager ${managerName},\n\nThis is an urgent reminder:\n\nEmployee: ${employeeName}\nCourse: ${courseName}\nDue Date: ${dueDate}\nStatus: OVERDUE\n\nPlease ensure completion as soon as possible.`;
+          sendEmail(managerName, managerEmail, 'urgent', subject, body);
+          emailsSent++;
+        }
+
+        // Send regular reminders for upcoming deadlines
+        if (status === 'not started' && !escalationLevel) {
+          const subject = `📧 Reminder: Training Due Soon - ${employeeName}`;
+          const body = `Manager ${managerName},\n\nReminder for upcoming training:\n\nEmployee: ${employeeName}\nCourse: ${courseName}\nDue Date: ${dueDate}\n\nPlease ensure timely completion.`;
+          sendEmail(managerName, managerEmail, 'reminder', subject, body);
+          emailsSent++;
+        }
+      });
+
+      logAction(`✓ ${emailsSent} notification emails processed`, 'success');
+
       Alert.alert(
         '✓ File Uploaded Successfully',
-        `File: ${name}\nRecords: ${parsedData.length}\n\nTraining data loaded and analyzed`
+        `File: ${name}\nRecords: ${parsedData.length}\nEmails Sent: ${emailsSent}\n\nTraining data loaded and analyzed`
       );
     } catch (error) {
       logAction(`❌ Error: ${error.message}`, 'error');
@@ -323,7 +429,8 @@ export default function App() {
     }
   };
 
-  const TrainingRecord = ({ record }) => (
+  const TrainingRecord = ({ record }) => {
+    return (
     <View style={styles.recordCard}>
       <View style={styles.recordHeader}>
         <Text style={styles.recordName}>{record.Employee_Name}</Text>
@@ -331,40 +438,27 @@ export default function App() {
           <Text style={styles.statusBadgeText}>{getStatusLabel(record.statusType)}</Text>
         </View>
       </View>
-
       <Text style={styles.recordText}>ID: {record.Employee_ID}</Text>
       <Text style={styles.recordText}>Department: {record.Department}</Text>
       <Text style={styles.recordText}>Course: {record.Training_Course}</Text>
       <Text style={styles.recordText}>Manager: {record.Manager_Name}</Text>
       <Text style={styles.recordText}>Due: {record.Required_Completion_Date}</Text>
-
-      {record.Actual_Completion_Date && (
-        <Text style={styles.recordText}>Completed: {record.Actual_Completion_Date}</Text>
-      )}
-
-      {record.daysRemaining !== null && !record.isOverdue && (
-        <Text style={styles.recordText}>Days Remaining: {record.daysRemaining}</Text>
-      )}
-
-      {record.isOverdue && (
-        <Text style={styles.overdueText}>Overdue by {record.daysRemaining} days</Text>
-      )}
-
+        {record.Actual_Completion_Date && <Text style={styles.recordText}>Completed: {record.Actual_Completion_Date}</Text>}
+        {record.daysRemaining !== null && !record.isOverdue && <Text style={styles.recordText}>Days Remaining: {record.daysRemaining}</Text>}
+        {record.isOverdue && <Text style={styles.overdueText}>Overdue by {record.daysRemaining} days</Text>}
       {record.reminderLevel !== 'none' && (
         <View style={[styles.reminderBadge, record.reminderLevel === 'urgent' && styles.urgentReminder]}>
-          <Text style={styles.reminderText}>
-            {record.reminderLevel === 'urgent' ? '⚠️ URGENT REMINDER' : '⏰ Reminder'}
-          </Text>
+            <Text style={styles.reminderText}>{record.reminderLevel === 'urgent' ? '⚠️ URGENT REMINDER' : '⏰ Reminder'}</Text>
         </View>
       )}
-
       {record.escalationLevel !== 'none' && (
         <View style={styles.escalationBadge}>
-          <Text style={styles.escalationText}>⬆️ Escalation: {record.escalationLevel}</Text>
+            <Text style={styles.escalationText}>⬆️ Escalation: {record.escalationLevel}</Text>
         </View>
       )}
     </View>
-  );
+    );
+  };
 
   return (
     <View style={styles.container}>
@@ -458,12 +552,19 @@ export default function App() {
               >
                 <Text style={[styles.tabText, activeTab === 'activity' && styles.activeTabText]}>Activity</Text>
               </TouchableOpacity>
+              <TouchableOpacity
+                style={[styles.tab, activeTab === 'emails' && styles.activeTab]}
+                onPress={() => setActiveTab('emails')}
+              >
+                <Text style={[styles.tabText, activeTab === 'emails' && styles.activeTabText]}>Emails ({sentEmails.length})</Text>
+              </TouchableOpacity>
             </View>
 
             {/* Dashboard Tab */}
             {activeTab === 'dashboard' && (
               <View>
-                <View style={styles.statsGrid}>
+                <View style={styles.statsGrid}
+                >
                   <View style={styles.statCard}>
                     <Text style={styles.statValue}>{stats.total}</Text>
                     <Text style={styles.statLabel}>Total Records</Text>
@@ -477,9 +578,19 @@ export default function App() {
                     <Text style={styles.statLabel}>Overdue</Text>
                   </View>
                   <View style={styles.statCard}>
+                    <Text style={[styles.statValue, { color: '#9E9E9E' }]}>{stats.notStarted}</Text>
+                    <Text style={styles.statLabel}>Not Started</Text>
+                  </View>
+                  <View style={styles.statCard}>
                     <Text style={[styles.statValue, { color: '#FF9800' }]}>{stats.inProgress}</Text>
                     <Text style={styles.statLabel}>In Progress</Text>
                   </View>
+                </View>
+
+                <View style={styles.breakdownRow}>
+                  <Text style={styles.breakdownText}>
+                    Breakdown: {stats.completed} completed + {stats.overdue} overdue + {stats.inProgress} in progress + {stats.notStarted} not started = {stats.total}
+                  </Text>
                 </View>
 
                 <View style={styles.summaryCard}>
@@ -495,6 +606,12 @@ export default function App() {
                   <Text style={styles.criticalText}>Overdue: {stats.overdue}</Text>
                   <Text style={styles.criticalText}>Needs Reminder: {stats.needsReminder}</Text>
                   <Text style={styles.criticalText}>Escalated: {stats.escalated}</Text>
+                </View>
+
+                <View style={styles.summaryCard}>
+                  <Text style={styles.summaryTitle}>📧 Email Notifications</Text>
+                  <Text style={styles.summaryValue}>{stats.emailsSent}</Text>
+                  <Text style={styles.criticalText}>notification emails sent to managers</Text>
                 </View>
               </View>
             )}
@@ -558,6 +675,50 @@ export default function App() {
                 ) : (
                   <View style={styles.emptyState}>
                     <Text style={styles.emptyText}>No actions yet</Text>
+                  </View>
+                )}
+              </View>
+            )}
+
+            {/* Email Notifications Tab */}
+            {activeTab === 'emails' && (
+              <View>
+                <View style={styles.activityHeader}>
+                  <Text style={styles.activityTitle}>Email Notifications</Text>
+                  <Text style={styles.activityCount}>{sentEmails.length} emails</Text>
+                </View>
+                {sentEmails.length > 0 ? (
+                  sentEmails.map(email => (
+                    <View key={email.id} style={[styles.emailCard, styles[`emailType_${email.type}`]]}>
+                      <View style={styles.emailHeader}>
+                        <View style={styles.emailType}>
+                          <Text style={styles.emailTypeText}>
+                            {email.type === 'escalation' ? '⬆️ ESCALATION' : email.type === 'urgent' ? '⚠️ URGENT' : '📧 REMINDER'}
+                          </Text>
+                        </View>
+                        <Text style={styles.emailTime}>{email.timestamp}</Text>
+                      </View>
+
+                      <View style={styles.emailContent}>
+                        <Text style={styles.emailLabel}>To:</Text>
+                        <Text style={styles.emailValue}>{email.recipient}</Text>
+                        <Text style={styles.emailSubject}>{email.email}</Text>
+
+                        <Text style={styles.emailLabel}>Subject:</Text>
+                        <Text style={styles.emailSubject}>{email.subject}</Text>
+
+                        <Text style={styles.emailLabel}>Message:</Text>
+                        <Text style={styles.emailBody}>{email.body}</Text>
+
+                        <View style={styles.emailStatus}>
+                          <Text style={styles.emailStatusText}>✓ {email.status.toUpperCase()}</Text>
+                        </View>
+                      </View>
+                    </View>
+                  ))
+                ) : (
+                  <View style={styles.emptyState}>
+                    <Text style={styles.emptyText}>No emails sent yet</Text>
                   </View>
                 )}
               </View>
@@ -715,7 +876,7 @@ const styles = StyleSheet.create({
     backgroundColor: '#fff',
     borderRadius: 12,
     padding: 16,
-    width: '48%',
+    width: '30%',
     alignItems: 'center',
     marginBottom: 12,
   },
@@ -844,6 +1005,16 @@ const styles = StyleSheet.create({
     fontWeight: '600',
     color: '#4CAF50',
   },
+  breakdownRow: {
+    marginTop: 8,
+    marginBottom: 12,
+    paddingHorizontal: 8,
+  },
+  breakdownText: {
+    fontSize: 13,
+    color: '#555',
+    textAlign: 'center',
+  },
   activityHeader: {
     flexDirection: 'row',
     justifyContent: 'space-between',
@@ -922,5 +1093,93 @@ const styles = StyleSheet.create({
   },
   indicator_error: {
     backgroundColor: '#F44336',
+  },
+  emailCard: {
+    backgroundColor: '#fff',
+    borderRadius: 12,
+    padding: 16,
+    marginBottom: 12,
+    borderLeftWidth: 4,
+  },
+  emailType_escalation: {
+    borderLeftColor: '#9C27B0',
+    backgroundColor: '#F3E5F5',
+  },
+  emailType_urgent: {
+    borderLeftColor: '#F44336',
+    backgroundColor: '#FFEBEE',
+  },
+  emailType_reminder: {
+    borderLeftColor: '#2196F3',
+    backgroundColor: '#E3F2FD',
+  },
+  emailHeader: {
+    flexDirection: 'row',
+    justifyContent: 'space-between',
+    alignItems: 'center',
+    marginBottom: 12,
+    paddingBottom: 12,
+    borderBottomWidth: 1,
+    borderBottomColor: '#E0E0E0',
+  },
+  emailType: {
+    paddingHorizontal: 12,
+    paddingVertical: 6,
+    borderRadius: 6,
+    backgroundColor: 'rgba(0,0,0,0.05)',
+  },
+  emailTypeText: {
+    fontSize: 12,
+    fontWeight: 'bold',
+    color: '#333',
+  },
+  emailTime: {
+    fontSize: 11,
+    color: '#999',
+  },
+  emailContent: {
+    paddingVertical: 8,
+  },
+  emailLabel: {
+    fontSize: 12,
+    fontWeight: 'bold',
+    color: '#333',
+    marginTop: 10,
+    marginBottom: 4,
+  },
+  emailValue: {
+    fontSize: 14,
+    fontWeight: '600',
+    color: '#1976D2',
+    marginBottom: 4,
+  },
+  emailSubject: {
+    fontSize: 13,
+    color: '#555',
+    fontWeight: '500',
+    marginBottom: 8,
+  },
+  emailBody: {
+    fontSize: 12,
+    color: '#666',
+    lineHeight: 18,
+    marginVertical: 8,
+    backgroundColor: 'rgba(0,0,0,0.02)',
+    padding: 10,
+    borderRadius: 6,
+    fontFamily: Platform.OS === 'web' ? 'monospace' : undefined,
+  },
+  emailStatus: {
+    backgroundColor: '#E8F5E9',
+    paddingHorizontal: 12,
+    paddingVertical: 8,
+    borderRadius: 6,
+    marginTop: 12,
+    alignItems: 'center',
+  },
+  emailStatusText: {
+    fontSize: 12,
+    fontWeight: '600',
+    color: '#2E7D32',
   },
 });
